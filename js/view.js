@@ -13,8 +13,8 @@ export const toDoc = (x, y) => [(x - V.tx) / V.s, (y - V.ty) / V.s];
 export const toView = (x, y) => [x * V.s + V.tx, y * V.s + V.ty];
 
 export function fit() {
-  const m = Math.min(28, V.w * .05), s = Math.min((V.w - 2 * m) / S.w, (V.h - 2 * m) / S.h);
-  Object.assign(V, { s: s > 0 ? s : 1, fitted: true }); V.tx = (V.w - S.w * V.s) / 2; V.ty = (V.h - S.h * V.s) / 2; redraw();
+  const m = Math.min(28, V.w * .05), top = 54, s = Math.min((V.w - 2 * m) / S.w, (V.h - top - m) / S.h); // arriba va el rótulo de la capa
+  Object.assign(V, { s: s > 0 ? s : 1, fitted: true }); V.tx = (V.w - S.w * V.s) / 2; V.ty = Math.max(top, (V.h - S.h * V.s) / 2); redraw();
 }
 export function zoomAt(x, y, k) {
   const min = Math.min(.05, 40 / Math.max(S.w, S.h)), s = clamp(V.s * k, min, 40), r = s / V.s;
@@ -71,8 +71,13 @@ export function initView(el, m, t) {
     for (const c of [main, top]) { c.width = Math.round(V.w * V.dpr); c.height = Math.round(V.h * V.dpr); }
     if (!S.w) return;
     if (V.fitted) fit(); else { V.tx += V.w / 2 - cxOld; V.ty += V.h / 2 - cyOld; }
+    full = true; // cambiar el tamaño de un lienzo lo vacía
     if (raf) { cancelAnimationFrame(raf); raf = 0; } draw();
   }).observe(stage);
+
+  // El móvil puede vaciar los lienzos al pasar a segundo plano.
+  for (const c of [main, top]) c.addEventListener('contextrestored', () => redraw());
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.w) redraw(); });
 
   top.addEventListener('pointerdown', (e) => {
     if (!S.w) return;

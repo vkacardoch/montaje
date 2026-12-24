@@ -1,6 +1,6 @@
 // Documento, capas, historial y composición.
 import { canvas, cx, copy, uid, MAX_AREA, MAX_SIDE, MOBILE, fitScale } from './util.js';
-import { mul, apply, trs, boundsOf } from './geom.js';
+import { mul, inv, apply, trs, boundsOf } from './geom.js';
 import { alphaBounds } from './pixels.js';
 import { ver, bump } from './versions.js';
 import { adjust } from './gl.js';
@@ -9,7 +9,8 @@ import { rasterVector } from './vector.js';
 export const S = { w: 0, h: 0, bg: null, layers: [], active: null, sel: null, name: 'montaje' };
 const subs = new Set();
 export const onChange = (f) => subs.add(f);
-export const changed = (what = 'all') => subs.forEach((f) => f(what));
+export const changed = (what = 'all') => { if (what === 'active' && last) last.active = S.active; notify(what); };
+const notify = (what) => subs.forEach((f) => f(what));
 
 export const layer = (id) => S.layers.find((l) => l.id === id);
 export const active = () => layer(S.active) || null;
@@ -26,7 +27,8 @@ const snap = () => ({ w: S.w, h: S.h, bg: S.bg, active: S.active, sel: S.sel, la
 let last = null, past = [], future = [], hold = 0;
 const BUDGET = MOBILE ? 3.2e8 : 1.4e9;
 
-function restore(s) { Object.assign(S, { w: s.w, h: s.h, bg: s.bg, active: s.active, sel: s.sel, layers: s.layers.map(snapLayer) }); last = snap(); }
+/** Deshacer no cambia de capa por su cuenta: solo si la elegida deja de existir o vuelve una eliminada. */
+function restore(s) { const ids = (x) => x.map((l) => l.id).sort().join(), keep = ids(s.layers) === ids(S.layers) ? S.active : s.active; Object.assign(S, { w: s.w, h: s.h, bg: s.bg, active: keep, sel: s.sel, layers: s.layers.map(snapLayer) }); last = snap(); }
 function weigh() {
   const live = new Set(), seen = new Set(); let n = 0;
   const each = (s, f) => { for (const l of s.layers) { f(l.src); if (l.mask) f(l.mask); } if (s.sel) f(s.sel.c); };
@@ -37,7 +39,14 @@ function weigh() {
   }
   return n;
 }
+const unit = (l) => mul(matrix(l), [l.src.width, 0, 0, l.src.height, 0, 0]);
+/** Si se mueve, escala o gira la capa elegida, la selección la acompaña. */
+function follow() {
+  const a = active(), b = a && last?.layers.find((l) => l.id === a.id); if (!b || !S.sel || S.sel !== last.sel) return;
+  const m0 = unit(b), m1 = unit(a); if (m0.some((v, i) => Math.abs(v - m1[i]) > 1e-6)) S.sel = { c: S.sel.c, M: mul(mul(m1, inv(m0)), S.sel.M) };
+}
 export function commit(label, patches = []) {
+  follow();
   const now = snap();
   past.push({ label, before: last, after: now, patches }); last = now; future = [];
   while (past.length > 80 || (past.length > 1 && weigh() > BUDGET)) past.shift();
@@ -101,12 +110,13 @@ const bcache = new WeakMap();
 export function bounds(l) {
   const W = l.src.width, H = l.src.height, key = ver(l.src) + '/' + (l.mask ? ver(l.mask) : '-'), hit = bcache.get(l.mask || l.src);
   if (hit && hit.key === key && hit.src === l.src) return hit.b;
-  const k = Math.min(1, 320 / Math.max(W, H)), t = canvas(Math.ceil(W * k), Math.ceil(H * k), { willReadFrequently: true }), g = cx(t);
+  const k = Math.min(1, 320 / Math.max(W, H)), t = canvas(Math.ceil(W * k), Math.ceil(H * k), undefined), g = cx(t);
   g.drawImage(l.src, 0, 0, t.width, t.height);
   if (l.mask) { g.globalCompositeOperation = 'destination-in'; g.drawImage(l.mask, 0, 0, t.width, t.height); }
-  const r = alphaBounds(g.getImageData(0, 0, t.width, t.height).data, t.width, t.height), fx = W / t.width, fy = H / t.height;
+  const px = g.getImageData(0, 0, t.width, t.height).data, map = new Uint8Array(t.width * t.height); for (let i = 0; i < map.length; i++) map[i] = px[i * 4 + 3];
+  const r = alphaBounds(px, t.width, t.height), fx = W / t.width, fy = H / t.height;
   const b = r ? { x: r.x * fx, y: r.y * fy, w: r.w * fx, h: r.h * fy } : { x: 0, y: 0, w: W, h: H };
-  b.empty = !r;
+  b.empty = !r; b.map = map; b.mw = t.width; b.mh = t.height;
   bcache.set(l.mask || l.src, { key, src: l.src, b }); return b;
 }
 
@@ -116,6 +126,16 @@ export const corners = (l, b = bounds(l)) => { const m = matrix(l); return [[b.x
 export const box = (l) => boundsOf(corners(l));
 /** Mantiene quieto en el documento un punto local mientras cambian escala, giro o tamaño. */
 export function pin(l, px, py, dx, dy) { const [x, y] = apply(matrix(l), px, py); l.x += dx - x; l.y += dy - y; }
+
+/** Opacidad (0-255) de una capa en un punto de sus propios píxeles, según un mapa reducido. */
+export function alphaIn(l, x, y, b = bounds(l)) { const u = Math.floor(x / l.src.width * b.mw), v = Math.floor(y / l.src.height * b.mh); return u < 0 || v < 0 || u >= b.mw || v >= b.mh ? 0 : b.map[v * b.mw + u]; }
+/** ¿Se ve algo de la capa en este punto del documento? Tiene en cuenta si está dentro de otra. */
+export function shows(l, dx, dy) {
+  if (!l.visible || l.opacity < .03 || alphaIn(l, ...apply(inv(matrix(l)), dx, dy)) < 17) return false;
+  if (!l.clip) return true; let i = index(l) - 1; while (i > 0 && S.layers[i].clip) i--; return i < 0 || shows(S.layers[i], dx, dy);
+}
+/** Capa que se ve arriba del todo en un punto. */
+export function topAt(dx, dy) { for (let i = S.layers.length - 1; i >= 0; i--) if (shows(S.layers[i], dx, dy)) return S.layers[i]; return null; }
 
 // ── Composición ──────────────────────────────────────────────────────────────
 const pool = [];

@@ -19,7 +19,7 @@ function setTool(id) {
   document.body.classList.remove('folded', 'layers-open');
   V.tool?.leave?.(); if (S.layers.length === 1 && !active()) { S.active = S.layers[0].id; renderLayers(); } tool = id; V.tool = TOOLS[id]; V.tool.enter?.();
   for (const b of $('#tools').children) { const on = b.dataset.tool === id; b.setAttribute('aria-pressed', on); if (on) b.scrollIntoView({ block: 'nearest', inline: 'center' }); }
-  $('#panel').scrollTop = 0; panel(); redraw();
+  $('#panel').scrollTop = 0; panel(); renderTarget(); redraw();
 }
 function panel() { if (!want) { want = true; queueMicrotask(renderPanel); } }
 function renderPanel() {
@@ -61,6 +61,14 @@ function renderLayers() {
   $('#layer-actions').replaceChildren(btn('Añadir foto', 'image-plus', choose, { only: true }), btn('Duplicar', 'copy', () => duplicate(active()), { only: true, disabled: !l }), btn('Combinar con la de abajo', 'arrow-down-to-line', () => mergeDown(active()), { only: true, disabled: i < 1 }), btn('Subir', 'arrow-up', () => reorder(active(), 1), { only: true, disabled: !l || i === S.layers.length - 1 }), btn('Bajar', 'arrow-down', () => reorder(active(), -1), { only: true, disabled: i < 1 }), btn('Eliminar', 'trash-2', () => remove(active()), { only: true, disabled: !l }));
   $('#count').textContent = S.layers.length;
 }
+/** Siempre a la vista: en qué capa se está trabajando. Al tocarlo se cambia, sin perder la selección. */
+const VERB = { move: 'Moviendo', cut: 'Recortando', erase: 'Borrador en', deform: 'Deformando', blend: 'Fusionando', remove: 'Quitando en', clone: 'Clonando en', tune: 'Ajustando', fx: 'Efectos en' };
+function renderTarget() {
+  const t = $('#target'), l = active(), s = t.querySelector('select'); t.hidden = S.layers.length < 2 || !VERB[tool]; if (t.hidden) return;
+  t.classList.toggle('none', !l); t.querySelector('span').textContent = l ? VERB[tool] : ''; t.querySelector('b').textContent = l ? l.name : 'Elige una capa';
+  s.replaceChildren(...(l ? [] : [new Option('Elige una capa', '')]), ...[...S.layers].reverse().map((x) => new Option(x.name + (x.visible ? '' : ' (oculta)'), x.id))); s.value = l ? l.id : '';
+}
+$('#target select').onchange = (e) => { if (e.target.value) { S.active = e.target.value; changed('active'); } e.target.blur(); };
 function rename(l, name) {
   const i = el('input', { value: l.name, maxLength: 40, 'aria-label': 'Nombre de la capa' }); let done = false;
   const end = (ok) => { if (done) return; done = true; if (ok && i.value.trim() && i.value.trim() !== l.name) { l.name = i.value.trim(); commit('Renombrar'); } else renderLayers(); };
@@ -75,7 +83,7 @@ function dragLayer(e, li, l) {
 }
 
 onChange((what) => {
-  if (!S.w || !tool) return; V.tool?.sync?.(); sweep(); renderLayers(); panel(); redraw();
+  if (!S.w || !tool) return; V.tool?.sync?.(); sweep(); renderLayers(); renderTarget(); panel(); redraw();
   $('#undo').disabled = !canUndo() && !V.tool?.pending?.(); $('#redo').disabled = !canRedo(); if (what === 'commit' || what === 'all') plan();
 });
 function doUndo() { if (isBusy() || busyPointer()) return; const t = V.tool; if (t?.pending?.()) { t.discard(); changed('active'); return; } t?.discard?.(); if (!undo()) changed('active'); }

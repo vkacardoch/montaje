@@ -1,5 +1,5 @@
 // Herramientas. Cada una define su panel y cómo responde al puntero.
-import { S, active, layer, commit, revert, changed, bounds, corners, box, matrix, pin, image, touch, live, insert, makeLayer, index, refreshVector, rasterize, ownMask, bakeAdjust, mergeLayers } from './doc.js';
+import { S, active, layer, commit, revert, changed, bounds, corners, box, matrix, pin, image, touch, live, insert, makeLayer, index, refreshVector, rasterize, ownMask, shows, topAt, alphaIn, bakeAdjust, mergeLayers } from './doc.js';
 import { V, redraw, toDoc, toView, flash, fit } from './view.js';
 import { mul, inv, apply, trs, clamp, boundsOf, homography, convex, meshPoint, meshGrid } from './geom.js';
 import { canvas, cx, copy, fitScale, el } from './util.js';
@@ -17,8 +17,11 @@ const local = (l, p) => apply(inv(matrix(l)), p.dx, p.dy);
 const pxScale = (l) => V.s * Math.sqrt(Math.abs(l.sx * l.sy)); // píxeles de pantalla por píxel de capa
 const needLayer = () => note('Ninguna capa elegida. Con dos dedos acercas la vista; toca una capa para trabajar con ella.');
 const usable = (l) => { if (!l) { toast('Primero elige una capa.'); return false; } if (!l.visible) { toast('Esta capa está oculta.'); return false; } return true; };
-/** Capa activa lista para editar. Si no hay ninguna, el toque solo elige la que está debajo. */
-const ready = (p) => { const l = active(); if (l) return usable(l) ? l : null; const t = hit(p.dx, p.dy); if (t) { S.active = t.id; changed('active'); toast('Ahora trabajas en «' + t.name + '».'); } return null; };
+const choose = (id) => { S.active = id; changed('active'); };
+/** Capa sobre la que se trabaja. Nunca cambia sola; si no hay ninguna elegida, es la que se toca. */
+const ready = (p) => { let l = active(); if (!l) { l = topAt(p.dx, p.dy); if (!l) { toast('Ahí no hay ninguna imagen.'); return null; } choose(l.id); } return usable(l) ? l : null; };
+const offer = (msg, t, then) => toast(msg, t ? ['Usar «' + short(t) + '»', () => { choose(t.id); then?.(layer(t.id)); }] : null);
+const short = (l) => (l.name.length > 16 ? l.name.slice(0, 15) + '…' : l.name);
 const vectorToImage = (l) => { if (rasterize(l)) toast('El texto o la forma ahora es una imagen: ya no se puede reescribir.'); };
 
 const ACC = '#e5281b';
@@ -29,17 +32,8 @@ function line(o, pts, close = true, w = 1.5) {
 function knob(o, [x, y], r = 6.5, fill = '#fff') { o.beginPath(); o.arc(x, y, r, 0, 7); o.fillStyle = fill; o.shadowColor = 'rgba(0,0,0,.5)'; o.shadowBlur = 4; o.fill(); o.shadowBlur = 0; o.lineWidth = 1.5; o.strokeStyle = fill === '#fff' ? ACC : '#fff'; o.stroke(); }
 
 // ── Mover ────────────────────────────────────────────────────────────────────
-const probe = canvas(1, 1, { willReadFrequently: true });
-function hit(dx, dy) {
-  const g = cx(probe);
-  for (let i = S.layers.length - 1; i >= 0; i--) {
-    const l = S.layers[i]; if (!l.visible) continue;
-    const [x, y] = apply(inv(matrix(l)), dx, dy); if (x < 0 || y < 0 || x >= l.src.width || y >= l.src.height) continue;
-    const im = image(l), k = im.width / l.src.width; g.clearRect(0, 0, 1, 1); g.drawImage(im, -Math.floor(x * k), -Math.floor(y * k));
-    if (g.getImageData(0, 0, 1, 1).data[3] > 16 || (l.kind === 'text' && l.id === S.active)) return l;
-  }
-  return null;
-}
+const probe = canvas(1, 1);
+const hit = (dx, dy) => { const a = active(); if (a?.kind === 'text' && a.visible) { const [x, y] = apply(inv(matrix(a)), dx, dy); if (x >= 0 && y >= 0 && x < a.src.width && y < a.src.height) { const t = topAt(dx, dy); if (!t || index(t) < index(a)) return a; } } return topAt(dx, dy); };
 const inPoly = (q, x, y) => { let r = false; for (let i = 0, j = 3; i < 4; j = i++) { const [a, b] = q[i], [c, d] = q[j]; if ((b > y) !== (d > y) && x < ((c - a) * (y - b)) / (d - b) + a) r = !r; } return r; };
 
 /** Los dos dedos deben caer sobre la capa (o a su alrededor, si se ve muy pequeña). */
@@ -161,7 +155,7 @@ const HINT = {
   wand: 'Toca un color para seleccionar esa zona.', brush: 'Pinta encima de la zona.',
 };
 /** Recuadro de la capa, en coordenadas del documento, para repintar solo esa parte. */
-const area = (l, r, k = 1) => (l.shadow || l.glow || l.line ? 'all' : boundsOf([[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]].map(([x, y]) => apply(matrix(l), x * k, y * k))));
+const area = (l, r) => (l.shadow || l.glow || l.line ? 'all' : boundsOf([[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]].map(([x, y]) => apply(matrix(l), x, y))));
 function selectionTool(cfg, items, actions) {
   let d = null, stroke = null, pend = false;
     return {
@@ -169,38 +163,46 @@ function selectionTool(cfg, items, actions) {
     enter() { if (cfg.mode === 'object') preload('object'); },
     leave() { cfg.look = false; V.over = null; sel.dropPreview(); },
     frame() {
+      if (cfg.look && !stroke && sel.isEmpty()) cfg.look = false;
       const l = active(); let r = null; if (stroke && pend) { pend = false; r = stroke.flush(); if (r) sel.mark(stroke.sel, r); }
-      V.over = cfg.look && l?.visible ? sel.preview(l) : null; return r && cfg.look && l ? area(l, r, 1 / stroke.k) : null;
+      V.over = cfg.look && l?.visible ? sel.preview(l) : null; return r && cfg.look && l ? (l.shadow || l.glow || l.line ? 'all' : boundsOf([[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]].map((q) => apply(stroke.sel.M, ...q)))) : null;
     },
     async person() { const l = active(); if (!usable(l)) return; await busy('Buscando personas…', async () => { if (!await sel.person(l, cfg.sub, cfg.feather)) toast('No se encontró ninguna persona en esta capa.'); }); },
+    /** Tras cada gesto: si lo marcado no toca la capa elegida, se dice y se ofrece la que sí está ahí. */
+    check(l, first) {
+      const u = sel.under(l); if (!u.n) return;
+      if (!u.own) offer(u.other ? `Ahí no hay nada de «${short(l)}», la capa elegida.` : `Esa zona no toca «${short(l)}».`, u.other);
+      else if (first && u.other && u.seen > 2 * u.own) offer(`Estás en «${short(l)}».`, u.other);
+    },
     down(p) {
-      const l = ready(p); if (!l) return; const q = local(l, p);
+      const l = ready(p); if (!l) return; const first = sel.isEmpty(); if (first && cfg.sub) { cfg.sub = false; refresh(); }
       if (cfg.mode === 'brush') {
-        const s = sel.current(l) || sel.draft(l); S.sel = s; const k = s.c.width / l.src.width;
-        stroke = new Stroke({ target: s.c, op: cfg.sub ? 'erase' : 'paint', size: cfg.size / pxScale(l) * k, hard: 1 - cfg.feather / 30 }); stroke.k = k; stroke.sel = s; stroke.add(q[0] * k, q[1] * k); pend = true; return;
+        const s = sel.current() || sel.draft(), iv = inv(s.M), k = Math.sqrt(Math.abs(iv[0] * iv[3] - iv[1] * iv[2])); S.sel = s;
+        stroke = new Stroke({ target: s.c, op: cfg.sub ? 'erase' : 'paint', size: cfg.size / V.s * k, hard: 1 - cfg.feather / 30 }); Object.assign(stroke, { iv, sel: s, first }); stroke.add(...apply(iv, p.dx, p.dy)); pend = true; return;
       }
-      d = { l, a: q, pts: [q], p };
+      d = { l, pts: [[p.dx, p.dy]], p, first };
     },
     move(p, all) {
-      if (stroke) { const l = active(), k = stroke.k; for (const e of all) { const q = local(l, e); stroke.add(q[0] * k, q[1] * k); } pend = true; return; }
-      if (!d) return; d.now = p; for (const e of all) { const q = local(d.l, e), z = d.pts[d.pts.length - 1]; if (Math.hypot(q[0] - z[0], q[1] - z[1]) * pxScale(d.l) > 1.5) d.pts.push(q); }
+      if (stroke) { for (const e of all) stroke.add(...apply(stroke.iv, e.dx, e.dy)); pend = true; return; }
+      if (!d) return; d.now = p; for (const e of all) { const z = d.pts[d.pts.length - 1]; if (Math.hypot(e.dx - z[0], e.dy - z[1]) * V.s > 1.5) d.pts.push([e.dx, e.dy]); }
     },
     async up(p) {
-      if (stroke) { const r = stroke.finish(); if (r) sel.mark(stroke.sel, r); const s = stroke; stroke = null; commit('Selección', s.patches()); return; }
-      if (!d) return; const { l, a, pts, p: p0 } = d; d = null; const b = local(l, p), moved = Math.hypot(p.x - p0.x, p.y - p0.y);
-      const inside = b[0] >= 0 && b[1] >= 0 && b[0] < l.src.width && b[1] < l.src.height;
-      if (moved < 6 && sel.current(l) && !inside && !hit(p.dx, p.dy)) { sel.clear(); toast('Selección soltada.', ['Deshacer', app.undo]); return; }
+      if (stroke) { const r = stroke.finish(); if (r) sel.mark(stroke.sel, r); const s = stroke; stroke = null; commit('Selección', s.patches()); const l = active(); if (l) this.check(l, s.first); return; }
+      if (!d) return; const { l, pts, p: p0, first } = d; d = null; const moved = Math.hypot(p.x - p0.x, p.y - p0.y), t = topAt(p.dx, p.dy);
+      if (moved < 6 && !first && !t) { sel.clear(); toast('Selección soltada.', ['Deshacer', app.undo]); return; }
       if (cfg.mode === 'object' || cfg.mode === 'wand') {
-        if (!inside) { const t = hit(p.dx, p.dy); if (t) { S.active = t.id; changed('active'); toast('Ahora trabajas en «' + t.name + '».'); } return; }
-        if (cfg.mode === 'wand') sel.wand(l, ...b, cfg.tol, cfg.near, cfg.sub, cfg.feather); else await busy('Buscando el objeto…', () => sel.object(l, ...b, cfg.sub, cfg.feather));
-      } else if (moved > 5 || pts.length > 6) {
-        if (cfg.mode === 'lasso') sel.add(l, (g) => { g.beginPath(); pts.forEach((q) => g.lineTo(...q)); g.closePath(); g.fill(); }, cfg.sub, cfg.feather);
-        else { // en ejes de pantalla, aunque la capa esté girada
-          const A = p0, B = p, m = inv(matrix(l)), P = (x, y) => apply(m, ...toDoc(x, y)), n = cfg.mode === 'rect' ? null : 72, q = [];
-          if (n) for (let i = 0; i < n; i++) { const t = i / n * 2 * Math.PI; q.push(P((A.x + B.x) / 2 + Math.cos(t) * (B.x - A.x) / 2, (A.y + B.y) / 2 + Math.sin(t) * (B.y - A.y) / 2)); } else q.push(P(A.x, A.y), P(B.x, A.y), P(B.x, B.y), P(A.x, B.y));
-          sel.add(l, (g) => { g.beginPath(); q.forEach((z) => g.lineTo(...z)); g.closePath(); g.fill(); }, cfg.sub, cfg.feather);
-        }
+        const run = async (x) => { if (!usable(x)) return; const b = local(x, p); if (cfg.mode === 'wand') sel.wand(x, ...b, cfg.tol, cfg.near, cfg.sub, cfg.feather); else await busy('Buscando el objeto…', () => sel.object(x, ...b, cfg.sub, cfg.feather)); };
+        // Se selecciona lo que se ve. Si lo tocado es de otra capa, se pregunta en vez de recortar algo tapado.
+        if (!t) toast('Ahí no hay ninguna imagen.'); else if (t.id !== l.id) offer(`Tocaste «${short(t)}», pero estás en «${short(l)}».`, t, run); else await run(l);
+        return;
       }
+      if (moved <= 5 && pts.length <= 6) return;
+      let q = pts;
+      if (cfg.mode !== 'lasso') { // en ejes de pantalla, aunque la capa esté girada
+        const A = p0, B = p, n = cfg.mode === 'rect' ? 0 : 72; q = n ? [] : [[A.dx, A.dy], [B.dx, A.dy], [B.dx, B.dy], [A.dx, B.dy]];
+        for (let i = 0; i < n; i++) { const a = i / n * 2 * Math.PI; q.push([(A.dx + B.dx) / 2 + Math.cos(a) * (B.dx - A.dx) / 2, (A.dy + B.dy) / 2 + Math.sin(a) * (B.dy - A.dy) / 2]); }
+      }
+      sel.add((g) => { g.beginPath(); q.forEach((z) => g.lineTo(...z)); g.closePath(); g.fill(); }, cfg.sub, cfg.feather); this.check(l, first);
     },
     cancel() { if (stroke) { stroke.cancel(); bump(stroke.target); stroke = null; revert(); } d = null; },
     overlay(o) {
@@ -208,18 +210,18 @@ function selectionTool(cfg, items, actions) {
       o.setLineDash([5, 5]); line(o, corners(l).map((p) => toView(...p)), true, 1); o.setLineDash([]);
       if (d?.now) {
         const A = d.p, B = d.now;
-        if (cfg.mode === 'lasso') line(o, d.pts.map((q) => toView(...apply(matrix(l), ...q))), false);
+        if (cfg.mode === 'lasso') line(o, d.pts.map((q) => toView(...q)), false);
         if (cfg.mode === 'rect') line(o, [[A.x, A.y], [B.x, A.y], [B.x, B.y], [A.x, B.y]]);
         if (cfg.mode === 'ellipse') { const q = []; for (let i = 0; i < 48; i++) { const t = i / 48 * 2 * Math.PI; q.push([(A.x + B.x) / 2 + Math.cos(t) * (B.x - A.x) / 2, (A.y + B.y) / 2 + Math.sin(t) * (B.y - A.y) / 2]); } line(o, q); }
       }
     },
     panel() {
-      const l = active(); if (!l) return [needLayer()]; const empty = sel.isEmpty(l), t = this;
+      const l = active(); if (!l) return [needLayer()]; const empty = sel.isEmpty(), t = this; if (empty) cfg.sub = false;
       return [
         chips(items, cfg.mode, (m) => { if (m === 'person') { t.person(); return; } cfg.mode = m; if (m === 'object') preload('object'); refresh(); redraw(); }, 'Forma de seleccionar'),
-        note(empty ? HINT[cfg.mode] : cfg.look ? 'Así quedaría al conservar. Puedes seguir seleccionando.' : 'En rojo, lo seleccionado. ' + (cfg.sub ? 'Ahora estás quitando zonas.' : 'Puedes seguir sumando zonas.')),
+        note(empty ? HINT[cfg.mode] : cfg.look ? 'Así quedaría al conservar. Puedes seguir seleccionando.' : 'En rojo, lo seleccionado de «' + short(l) + '». ' + (cfg.sub ? 'Ahora estás quitando zonas.' : 'Puedes seguir sumando zonas.')),
         actions(l, empty),
-        group(chips([[false, 'Sumar', 'plus'], [true, 'Restar', 'minus']], cfg.sub, (v) => { cfg.sub = v; refresh(); }, 'Sumar o restar'), btn('Invertir', 'blend', () => sel.invert(l)), btn('Limpiar', 'x', sel.clear, { disabled: empty })),
+        group(chips([[false, 'Sumar', 'plus'], [true, 'Restar', 'minus']], cfg.sub, (v) => { cfg.sub = v; refresh(); }, 'Sumar o restar'), btn('Invertir', 'blend', () => sel.invert()), btn('Limpiar', 'x', sel.clear, { disabled: empty })),
         cfg.mode === 'brush' ? sizeSlider(cfg) : null,
         cfg.mode === 'wand' ? slider('Tolerancia', { min: 2, max: 120, value: cfg.tol, input: (v) => { cfg.tol = v; } }) : null,
         cfg.mode === 'wand' ? toggle('Solo la zona unida', cfg.near, (v) => { cfg.near = v; }) : null,
@@ -231,21 +233,23 @@ function selectionTool(cfg, items, actions) {
 }
 const sizeSlider = (cfg, label = 'Tamaño') => slider(label, { min: 1, max: 240, value: cfg.size, fmt: (v) => Math.round(v), input: (v) => { cfg.size = v; flash(v); } });
 
+/** Aplica una acción solo si la selección toca la capa elegida: nunca se borra una capa entera sin querer. */
+const act = (l, f) => { if (!usable(l)) return; const u = sel.under(l); if (!u.own) { offer(`La selección no toca «${short(l)}». No se ha cambiado nada.`, u.other); return; } cut.look = cut.sub = false; f(); };
 const cutTool = selectionTool(cut,
   [['object', 'Objeto', 'mouse-pointer-click'], ['person', 'Persona', 'user-round'], ['lasso', 'Lazo', 'lasso'], ['brush', 'Pincel', 'brush'], ['rect', 'Rectángulo', 'square-dashed'], ['ellipse', 'Elipse', 'circle-dashed'], ['wand', 'Color', 'wand-sparkles']],
   (l, empty) => group(
-    btn('Conservar', 'check', () => { vectorToImage(l); sel.keepSel(l); toast('Fondo quitado. Con Borrador › Restaurar puedes recuperar zonas.'); }, { class: 'main', disabled: empty, title: 'Deja solo lo seleccionado' }),
+    btn('Conservar', 'check', () => act(l, () => { vectorToImage(l); sel.keepSel(l); toast('Recortado en «' + short(l) + '». Con Borrador › Restaurar recuperas zonas.'); }), { class: 'main', disabled: empty, title: 'Deja solo lo seleccionado' }),
     btn(cut.look ? 'Ver selección' : 'Ver resultado', cut.look ? 'eye-off' : 'eye', () => { cut.look = !cut.look; refresh(); redraw(); }, { disabled: empty, pressed: cut.look && !empty, title: 'Muestra cómo queda sobre las capas de detrás' }),
-    btn('Borrar', 'trash-2', () => { vectorToImage(l); sel.eraseSel(l); }, { disabled: empty, title: 'Borra lo seleccionado' }),
-    btn('Separar', 'layers', () => { if (sel.lift(l, true)) app.setTool('move'); }, { disabled: empty, title: 'Mueve lo seleccionado a una capa nueva' }),
-    btn('Copiar a capa', 'copy', () => { if (sel.lift(l, false)) app.setTool('move'); }, { disabled: empty })));
+    btn('Borrar', 'trash-2', () => act(l, () => { vectorToImage(l); sel.eraseSel(l); toast('Borrado en «' + short(l) + '».', ['Deshacer', app.undo]); }), { disabled: empty, title: 'Borra lo seleccionado' }),
+    btn('Separar', 'layers', () => act(l, () => { if (sel.lift(l, true)) app.setTool('move'); }), { disabled: empty, title: 'Mueve lo seleccionado a una capa nueva' }),
+    btn('Copiar a capa', 'copy', () => act(l, () => { if (sel.lift(l, false)) app.setTool('move'); }), { disabled: empty })));
 
 let again = null;
 async function heal(l, seed) {
-  if (sel.isEmpty(l)) return;
+  const u = sel.under(l); if (!usable(l) || !u.n) return; if (!u.own) { offer(`La selección no toca «${short(l)}». No se ha cambiado nada.`, u.other); return; }
   await busy('Rellenando…', async (say) => {
     vectorToImage(l); bakeAdjust(l);
-    const im = image(l), W = im.width, H = im.height, s = sel.current(l).c, t = copy(s, Math.min(512, s.width), Math.min(512, s.height));
+    const im = image(l), W = im.width, H = im.height, s = sel.ontoCapped(l), t = copy(s, Math.min(512, s.width), Math.min(512, s.height));
     const a = cx(t).getImageData(0, 0, t.width, t.height).data; let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
     for (let y = 0; y < t.height; y++) for (let x = 0; x < t.width; x++) if (a[(y * t.width + x) * 4 + 3] > 20) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
     const fx = W / t.width, fy = H / t.height; x0 *= fx; x1 = (x1 + 1) * fx; y0 *= fy; y1 = (y1 + 1) * fy;
@@ -270,14 +274,18 @@ const removeTool = selectionTool(rm, [['brush', 'Pincel', 'brush'], ['object', '
 
 // ── Borrador, pincel y clonar ────────────────────────────────────────────────
 const er = { size: 60, hard: .7, alpha: 1, mode: 'erase', soft: 20 }, br = { size: 18, hard: 1, alpha: 1, color: '#e5281b', where: 'new' }, cl = { size: 60, hard: .5, alpha: 1, from: null };
+/** ¿El trazo toca la capa? `ink`: exige píxeles visibles; si no, basta con caer dentro de ella. */
+const reaches = (l, b, [x, y], r, ink) => { for (let i = 0; i < 9; i++) { const a = i / 8 * 2 * Math.PI, k = i ? r * .35 : 0, u = x + Math.cos(a) * k, v = y + Math.sin(a) * k; if (ink ? alphaIn(l, u, v, b) > 16 : u >= 0 && v >= 0 && u < l.src.width && v < l.src.height) return true; } return false; };
 const strokeTool = (cfg, begin, label, panel, extra = {}) => {
-  let st = null, l = null;
+  let st = null, l = null, b0 = null, ok = false, first = null; const see = (q) => { if (!ok) ok = reaches(l, b0, q, st.size, cfg === er && er.mode !== 'restore'); };
   return {
     lite: true, brush: () => cfg.size,
-    down(p) { l = active(); const r = begin(p, l); if (!r) return; l = r.l; const q = local(l, p); st = new Stroke({ size: Math.max(.5, cfg.size / pxScale(l)), hard: cfg.hard, alpha: cfg.alpha, ...r.stroke(q) }); st.add(...q); this.pend = true; },
-    move(p, all) { if (!st) return; for (const e of all) st.add(...local(l, e)); this.pend = true; },
+    down(p) { l = active(); const was = l && bounds(l), r = begin(p, l); if (!r) return; b0 = was && l === r.l ? was : bounds(r.l); l = r.l; ok = false; first = topAt(p.dx, p.dy); const q = local(l, p); st = new Stroke({ size: Math.max(.5, cfg.size / pxScale(l)), hard: cfg.hard, alpha: cfg.alpha, ...r.stroke(q) }); st.add(...q); see(q); this.pend = true; },
+    move(p, all) { if (!st) return; for (const e of all) { const q = local(l, e); st.add(...q); see(q); } this.pend = true; },
     frame() { if (st && this.pend) { this.pend = false; const r = st.flush(); if (r) { touch(l, st.target, r); return area(l, r); } } return null; },
-    up() { if (!st) return; const r = st.finish(); if (r) touch(l, st.target, r); const s = st; st = null; commit(label(), s.patches()); },
+    up() {
+      if (!st) return; if (!ok) { const n = short(l); this.cancel(); offer(`Ahí no hay nada de «${n}», la capa elegida.`, first?.id !== S.active ? first : null); return; }
+      const r = st.finish(); if (r) touch(l, st.target, r); const s = st; st = null; commit(label(), s.patches()); },
     cancel() { if (st) { st.cancel(); bump(st.target); st = null; revert(); } },
     panel, overlay(o) { const a = active(); if (a) { o.setLineDash([5, 5]); line(o, corners(a, { x: 0, y: 0, w: a.src.width, h: a.src.height }).map((p) => toView(...p)), true, 1); o.setLineDash([]); } extra.overlay?.(o); }, ...extra.props,
   };
@@ -285,7 +293,7 @@ const strokeTool = (cfg, begin, label, panel, extra = {}) => {
 const edge = (cfg) => [sizeSlider(cfg), slider('Dureza', { value: cfg.hard * 100, fmt: (v) => Math.round(v) + ' %', input: (v) => { cfg.hard = v / 100; } }), slider('Opacidad', { min: 1, value: cfg.alpha * 100, fmt: (v) => Math.round(v) + ' %', input: (v) => { cfg.alpha = v / 100; } })];
 
 const eraser = strokeTool(er, (p, l) => {
-  if (!ready(p)) return null; vectorToImage(l);
+  l = ready(p); if (!l) return null; vectorToImage(l);
   if (er.mode === 'soften') { // el borde se funde con una copia suavizada, solo bajo la pincelada
     const m = ownMask(l), v = copy(m), g = cx(v); g.globalCompositeOperation = 'destination-in'; g.drawImage(l.src, 0, 0); const from = gl.adjust(v, { blur: er.soft * .0006 }, v.width, v.height, true);
     return { l, stroke: () => ({ target: m, op: 'replace', from }) };
@@ -300,13 +308,13 @@ const eraser = strokeTool(er, (p, l) => {
 
 const pencil = strokeTool(br, (p, l) => {
   if (br.where === 'new' && l?.kind !== 'draw') { const k = fitScale(S.w, S.h); l = insert(makeLayer({ name: 'Dibujo', kind: 'draw', src: canvas(S.w * k, S.h * k), sx: 1 / k, sy: 1 / k })); changed('layers'); }
-  if (!usable(l)) return null; vectorToImage(l); bakeAdjust(l);
+  if (br.where === 'here') l = ready(p); if (!l || !usable(l)) return null; vectorToImage(l); bakeAdjust(l);
   return { l, stroke: () => ({ target: l.src, color: br.color }) };
 }, () => 'Pintar', () => [color('Color', br.color, (c) => { br.color = c; refresh(); }), ...edge(br), chips([['new', 'En su propia capa'], ['here', 'Sobre la capa elegida']], br.where, (v) => { br.where = v; refresh(); }, 'Dónde pintar')]);
 
 let mark = null;
 const clone = strokeTool(cl, (p, l) => {
-  if (!ready(p)) return null; const q = local(l, p);
+  l = ready(p); if (!l) return null; const q = local(l, p);
   if (!cl.from || cl.from.id !== l.id || cl.pick || p.alt) { cl.from = { id: l.id, x: q[0], y: q[1], off: null }; cl.pick = false; toast('Origen marcado. Ahora pinta donde quieras copiarlo.'); refresh(); return null; }
   vectorToImage(l); bakeAdjust(l); const f = cl.from; f.off ??= [q[0] - f.x, q[1] - f.y]; const from = copy(l.src);
   return { l, stroke: () => ({ target: l.src, op: 'clone', from, dx: f.off[0], dy: f.off[1] }) };
@@ -441,7 +449,7 @@ function fadeRender(l, small) {
 const blend = {
   ...base,
   leave() { F = null; gl.freeTextures(); },
-  down(p) { const l = active(); if (fu.fade === 'off' || !l) return base.down(p); if (!usable(l)) return; vectorToImage(l); fd = { l, a: local(l, p), p, prev: fadeFor(l).g }; },
+  down(p) { if (fu.fade === 'off') return base.down(p); const l = ready(p); if (!l) return; vectorToImage(l); fd = { l, a: local(l, p), p, prev: fadeFor(l).g }; },
   move(p, a) { if (!fd) return base.move(p, a); fd.b = local(fd.l, p); fd.pv = p; if (Math.hypot(p.x - fd.p.x, p.y - fd.p.y) > 6) { fd.on = true; fadeFor(fd.l).g = { type: fu.fade, a: fd.a, b: fd.b }; fd.go = true; } },
   frame() { if (fd?.go) { fd.go = false; fadeRender(fd.l, true); } },
   up(p) { if (!fd) return base.up(p); const f = fd; fd = null; if (f.on) { fadeRender(f.l); commit('Desvanecer'); } },

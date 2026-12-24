@@ -43,7 +43,7 @@ export const note = (t) => el('p', { class: 'note' }, t);
 let tt = 0;
 export function toast(msg, action) {
   const t = document.getElementById('toast'); t.replaceChildren(el('span', {}, msg)); if (action) t.append(el('button', { type: 'button', onclick: () => { t.hidden = true; action[1](); } }, action[0]));
-  t.hidden = false; clearTimeout(tt); tt = setTimeout(() => { t.hidden = true; }, action ? 6000 : 3200);
+  t.hidden = false; clearTimeout(tt); tt = setTimeout(() => { t.hidden = true; }, action ? 7000 : 3200);
 }
 let depth = 0;
 export async function busy(msg, f) {
